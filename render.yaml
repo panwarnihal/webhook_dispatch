@@ -11,7 +11,7 @@ services:
     runtime: node
     plan: free
     region: singapore
-    buildCommand: npm ci --include=dev && npm run build
+    buildCommand: NODE_ENV=development npm ci && npm run build
     startCommand: node dist/index.js
     healthCheckPath: /health
     envVars:
