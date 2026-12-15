@@ -1,0 +1,27 @@
+databases:
+  - name: webhook-dispatcher-db
+    plan: free
+    region: singapore
+    databaseName: webhook_dispatcher
+    user: webhook_user
+
+services:
+  - type: web
+    name: webhook-dispatcher
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: node dist/index.js
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: RUN_MODE
+        value: all
+      - key: DATABASE_SSL
+        value: "false"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: webhook-dispatcher-db
+          property: connectionString
