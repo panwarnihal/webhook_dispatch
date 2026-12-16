@@ -28,6 +28,19 @@ export function createApp(deps: AppDependencies): Express {
   app.disable('x-powered-by');
   app.use(express.json({ limit: deps.config.BODY_LIMIT }));
 
+  app.get('/', (_req: Request, res: Response): void => {
+    res.status(200).json({
+      service: 'webhook-dispatcher',
+      status: 'ok',
+      endpoints: {
+        health: 'GET /health',
+        dispatch: 'POST /api/webhooks/dispatch',
+        jobStatus: 'GET /api/webhooks/jobs/:jobId',
+        mockReceiver: 'POST /api/mock-receiver',
+      },
+    });
+  });
+
   app.use(
     createMockAndHealthRouter({
       repo: deps.repo,
@@ -50,8 +63,11 @@ export function createApp(deps: AppDependencies): Express {
     }),
   );
 
-  app.use((_req: Request, res: Response): void => {
-    res.status(404).json({ error: 'not_found' });
+  app.use((req: Request, res: Response): void => {
+    res.status(404).json({
+      error: 'not_found',
+      message: `Cannot ${req.method} ${req.path}. Check GET / for available endpoints.`,
+    });
   });
 
   app.use(
