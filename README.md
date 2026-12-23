@@ -68,6 +68,131 @@ bash scripts/e2e.sh https://webhook-dispatcher-o6ci.onrender.com
 
 ---
 
+## System Diagrams
+
+### Data Flow Diagram (DFD)
+
+```mermaid
+flowchart LR
+    Client["Client / Producer"]
+    API["Express API (Zod + Sync SSRF Guard)"]
+    DB[("PostgreSQL (webhook_jobs, delivery_logs)")]
+    Dispatcher["WebhookDispatcher (Poll Loop + Lease Reaper)"]
+    Limiter["DomainRateLimiter (Token Bucket + Max In-Flight)"]
+    Delivery["DeliveryClient (undici + DNS SSRF Guard)"]
+    Target["Target Webhook Endpoint"]
+
+    Client -->|"POST /api/webhooks/dispatch"| API
+    API -->|"202 Accepted (jobId)"| Client
+    API -->|"INSERT queued job"| DB
+    API -.->|"wake()"| Dispatcher
+
+    Client -->|"GET /api/webhooks/jobs/:jobId"| API
+    API -->|"SELECT job + attempts"| DB
+
+    Dispatcher <-->|"Claim (SKIP LOCKED), Reserve, Complete / Defer, Reap"| DB
+    Dispatcher <-->|"tryAcquire / release / saturatedDomains"| Limiter
+    Dispatcher -->|"send(job, attempt, signal)"| Delivery
+    Delivery -->|"POST payload + Idempotency-Key / X-Attempt"| Target
+    Target -->|"HTTP status / error"| Delivery
+```
+
+### Entity-Relationship Diagram (ER)
+
+```mermaid
+erDiagram
+    webhook_jobs ||--o{ delivery_logs : "logs attempts (ON DELETE CASCADE)"
+
+    webhook_jobs {
+        uuid id PK "gen_random_uuid()"
+        text event_id "NOT NULL"
+        text destination_url "NOT NULL"
+        text domain "NOT NULL (normalized host)"
+        jsonb payload "NOT NULL"
+        text status "queued | processing | retrying | success | failed"
+        int attempt_count "DEFAULT 0 (>= 0)"
+        timestamptz next_run_at "DEFAULT NOW()"
+        timestamptz locked_at "nullable"
+        uuid lock_id "nullable (fencing token)"
+        timestamptz created_at "DEFAULT NOW()"
+        timestamptz updated_at "DEFAULT NOW()"
+    }
+
+    delivery_logs {
+        uuid id PK "gen_random_uuid()"
+        uuid job_id FK "REFERENCES webhook_jobs(id)"
+        int attempt_number "UNIQUE with job_id"
+        text status "in_progress | success | retrying | failed | interrupted"
+        int response_code "nullable"
+        text error_message "nullable (truncated <= 500 chars)"
+        timestamptz started_at "DEFAULT NOW()"
+        timestamptz completed_at "nullable"
+        int duration_ms "nullable"
+    }
+```
+
+### Job Lifecycle & Retry State Machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> queued : POST /api/webhooks/dispatch
+
+    queued --> processing : claimDueJobs (SKIP LOCKED + lock_id)
+    retrying --> processing : next_run_at <= NOW() & domain ready
+
+    processing --> queued : deferJob (rate limited, attempt_count = 0)
+    processing --> retrying : deferJob (rate limited, attempt_count > 0)
+
+    processing --> success : 2xx HTTP response
+    processing --> retrying : 5xx / 429 / timeout / network / shutdown (attempt < 4, +2s/4s/8s)
+    processing --> retrying : reaper expired lease (attempt < 4)
+
+    processing --> failed : 3xx / other 4xx / SSRF blocked
+    processing --> failed : retryable or expired lease at attempt 4
+
+    success --> [*]
+    failed --> [*]
+```
+
+### Delivery & Fencing Sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant A as Express API
+    participant P as PostgreSQL
+    participant W as WebhookDispatcher
+    participant R as DomainRateLimiter
+    participant D as DeliveryClient (undici)
+    participant T as Target Server
+
+    C->>A: POST /api/webhooks/dispatch
+    A->>A: Validate body (Zod) + URL literal/IP (Sync SSRF)
+    A->>P: INSERT INTO webhook_jobs (status='queued')
+    A-->>W: wake()
+    A-->>C: 202 Accepted { status: "queued", jobId }
+
+    W->>R: saturatedDomains()
+    W->>P: claimDueJobs (FOR UPDATE SKIP LOCKED, fresh lock_id)
+    W->>R: tryAcquire(domain)
+    alt Rate limit or in-flight cap reached
+        W->>P: deferJob(waitMs) WHERE lock_id matches
+    else Permitted
+        W->>P: reserveAttempt (attempt_count + 1, INSERT 'in_progress')
+        W->>D: send(job, attemptNumber, shutdownSignal)
+        D->>D: DNS lookup + net.BlockList check (SSRF Layer 2)
+        D->>T: POST payload (redirect='manual', timeout 15s)
+        T-->>D: Response / Timeout / Error
+        D-->>W: DeliveryOutcome
+        W->>R: release(domain)
+        W->>W: policy.decide() -> backoffMs(2s, 4s, 8s)
+        W->>P: completeAttempt WHERE id=$1 AND lock_id=$2 AND status='processing'
+    end
+```
+
+---
+
 ## Architecture & Design Decisions
 
 ### 1. Non-Blocking Ingestion & Background Execution
